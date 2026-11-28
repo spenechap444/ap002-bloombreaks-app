@@ -1,14 +1,31 @@
 import telnyx
+import logging
 import os
 import base64
 import time
+from concurrent.futures import ThreadPoolExecutor
 from nacl.signing import VerifyKey
 from nacl.exceptions import BadSignatureError
 from application.consumer.core.facade.Base import BaseService
 from application.consumer.core.facade.model.TextModels import text_subscribers
 
+logger = logging.getLogger(__name__)
+
 # should be in startup logic not in class declaration
 telnyx.api_key = os.environ['TELNYX_API_KEY']
+
+# Promo broadcasts run here, off the request thread, so the webhook can answer
+# Telnyx immediately. Sending inline took a few hundred ms per subscriber; once
+# that outlasted Telnyx's webhook timeout, Telnyx redelivered the same PROMO
+# event and the whole list got the broadcast again.
+# max_workers=1: broadcasts from this worker process run one at a time rather
+# than in parallel, which keeps the send rate to Telnyx predictable.
+# Each gunicorn worker gets its own executor (threads start lazily on first
+# submit, so nothing is shared across the fork).
+# Limitation: a broadcast in flight dies if the worker is killed (deploy,
+# crash). A durable queue (SQS + worker) is the upgrade path if that matters.
+_broadcast_executor = ThreadPoolExecutor(max_workers=1,
+                                         thread_name_prefix='promo-broadcast')
 
 class TextService(BaseService):
     def __init__(self, db):
@@ -20,12 +37,12 @@ class TextService(BaseService):
         # Confirms a webhook actually came from Telnyx (Ed25519), not a forged
         # request hitting our public endpoint. Must run BEFORE we trust the payload.
         if not signature_header or not timestamp_header:
-            print('Telnyx webhook rejected: missing signature headers')
+            logger.warning('Telnyx webhook rejected: missing signature headers')
             return False
 
         try:
             if abs(time.time() - int(timestamp_header)) > tolerance_seconds:
-                print('Telnyx webhook rejected: timestamp outside tolerance window')
+                logger.warning('Telnyx webhook rejected: timestamp outside tolerance window')
                 return False
 
             verify_key = VerifyKey(base64.b64decode(self.public_key))
@@ -36,7 +53,7 @@ class TextService(BaseService):
             verify_key.verify(signed_payload, base64.b64decode(signature_header))
             return True
         except (BadSignatureError, ValueError, TypeError) as e:
-            print(f'Telnyx webhook signature verification failed: {e}')
+            logger.warning('Telnyx webhook signature verification failed: %s', e)
             return False
 
     def subscribe(self, phone_number):
@@ -67,13 +84,14 @@ class TextService(BaseService):
         # Zero subscribers is the silent-failure trap: without this log an empty
         # fetch (no active rows, or a NULL admin_flag filtering everything out)
         # looks identical to a real send.
-        print(f'Fetched {len(subscribers)} active subscriber(s) for promotion')
+        logger.info('Fetched %d active subscriber(s) for promotion', len(subscribers))
         if not subscribers:
             return False, 'No active subscribers found - nothing sent'
         failed = []
         for number in subscribers:
             try:
-                print(f'Sending promotion to {number}: {f_request.data.message}')
+                logger.info('Sending promotion to %s', number)
+                logger.debug('Promotion body: %s', f_request.data.message)
                 client = telnyx.Telnyx(api_key=telnyx.api_key)
                 response = client.messages.send(
                     from_=self.from_number,
@@ -81,7 +99,7 @@ class TextService(BaseService):
                     text=f_request.data.message
                 )
             except Exception as e:
-                print(f'Telnyx error sending to {number}: {e}')
+                logger.error('Telnyx error sending to %s: %s', number, e)
                 failed.append(number)
 
         if failed:
@@ -91,20 +109,39 @@ class TextService(BaseService):
     def handle_webhook(self, webhook_payload):
         f_payload = self._dict_to_namespace(webhook_payload)
         event_type = f_payload.data.event_type
+        event_id = f_payload.data.id
 
         if event_type == 'message.received':
-            self._handle_inbound(f_payload)
+            # Telnyx redelivers any event it didn't get a timely 2xx for - a slow
+            # response, a 5xx, a dropped connection mid-deploy, or a 200 lost on
+            # the way back. Claiming the event ID first makes a redelivery a
+            # no-op instead of a second subscribe/broadcast.
+            # Only inbound messages are claimed: they're the only events with
+            # side effects. Delivery-status events just log, so a duplicate of
+            # one is harmless and not worth a DB write per recipient.
+            if not self.db.claim_webhook_event(event_id, event_type):
+                logger.info('Duplicate Telnyx event %s (%s) - already handled, skipping',
+                            event_id, event_type)
+                return
+            try:
+                self._handle_inbound(f_payload)
+            except Exception:
+                # Processing failed, so this delivery gets a 5xx and Telnyx will
+                # retry it. Release the claim or that retry would be skipped as a
+                # duplicate and the text silently lost.
+                self.db.release_webhook_event(event_id)
+                raise
         elif event_type in ('message.sent', 'message.finalized'):
             # Delivery-status events. 'to[].status' is the carrier's verdict
             # (delivered / sending / delivery_failed); 'errors' has the reason codes.
             raw = webhook_payload['data']['payload']
             for recipient in raw.get('to', []):
-                print(f"{event_type}: to={recipient.get('phone_number')} "
-                      f"status={recipient.get('status')}")
+                logger.info('%s: to=%s status=%s', event_type,
+                            recipient.get('phone_number'), recipient.get('status'))
             if raw.get('errors'):
-                print(f'{event_type} errors: {raw["errors"]}')
+                logger.error('%s errors: %s', event_type, raw['errors'])
         else:
-            print(f'Unhandled Telnyx event type: {event_type}')
+            logger.info('Unhandled Telnyx event type: %s', event_type)
 
     def _handle_inbound(self, f_payload):
         # Telnyx only ever hits this one webhook endpoint, so all keyword-based
@@ -114,20 +151,20 @@ class TextService(BaseService):
         from_number = getattr(f_payload.data.payload, 'from').phone_number
         raw_text = f_payload.data.payload.text.strip()
         message_body = raw_text.upper()
-        print(f'Inbound SMS from {from_number}: {message_body}')
+        logger.info('Inbound SMS from %s: %s', from_number, message_body)
 
-        if message_body == 'YES':
+        if message_body == 'START':
             success, msg = self.subscribe(from_number)
-            print(f'Subscribe result for {from_number}: {success} - {msg}')
+            logger.info('Subscribe result for %s: %s - %s', from_number, success, msg)
         elif message_body == 'STOP':
             success, msg = self.unsubscribe(from_number)
-            print(f'Unsubscribe result for {from_number}: {success} - {msg}')
+            logger.info('Unsubscribe result for %s: %s - %s', from_number, success, msg)
         elif message_body.startswith('PROMO'):
             # Pass raw_text, not the uppercased copy - the promotion message
             # should go out with its original casing.
             self._handle_admin_promo(from_number, raw_text)
         else:
-            print(f'No matching keyword for "{message_body}" from {from_number} - ignoring')
+            logger.info('No matching keyword for %r from %s - ignoring', message_body, from_number)
 
     # TODO: This can be deleted if promotion feature is built and this is forgotten
     # def _validate_admin(self, payload):
@@ -164,16 +201,30 @@ class TextService(BaseService):
             is_admin = True if number == from_number else is_admin
 
         if not is_admin:
-            print(f'PROMO rejected: {from_number} is not an admin')
+            logger.warning('PROMO rejected: %s is not an admin', from_number)
             return
         pin = os.environ.get('ADMIN_SMS_PIN')
         parts = raw_text.split(maxsplit=2)  # ["PROMO", "<pin>", "<message>"]
         if not pin:
-            print('PROMO rejected: ADMIN_SMS_PIN is not configured')
+            logger.error('PROMO rejected: ADMIN_SMS_PIN is not configured')
             return
         if len(parts) < 3 or parts[1] != pin:
-            print(f'PROMO rejected: bad or missing PIN from {from_number}')
+            logger.warning('PROMO rejected: bad or missing PIN from %s', from_number)
             return
 
-        success, msg = self.send_promotion({'data': {'message': parts[2]}})
-        print(f'Admin promo from {from_number}: {success} - {msg}')
+        # Hand the send loop to the background executor and return, so the
+        # webhook answers Telnyx right away. Everything above (admin lookup, PIN
+        # check) stays inline: it's fast, and if it fails the webhook 5xxs and
+        # Telnyx retries - which is what we want for a failure that happened
+        # before anything was sent.
+        _broadcast_executor.submit(self._run_broadcast, from_number, parts[2])
+        logger.info('Admin promo from %s accepted - broadcasting in background', from_number)
+
+    def _run_broadcast(self, from_number, message):
+        # Runs on the executor thread. Exceptions here would otherwise vanish
+        # into an unread Future, so log them with the traceback.
+        try:
+            success, msg = self.send_promotion({'data': {'message': message}})
+            logger.info('Admin promo from %s finished: %s - %s', from_number, success, msg)
+        except Exception:
+            logger.exception('Admin promo broadcast from %s crashed', from_number)
