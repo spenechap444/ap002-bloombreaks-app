@@ -92,7 +92,6 @@
           }
         },
         "required": [
-          "email",
           "firstName",
           "lastName",
           "userName",
