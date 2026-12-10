@@ -48,7 +48,10 @@ class authDB(PostgresDB):
                   user_type.bio,
                   user_type.notifications,
                   user_type.phone_nbr,
-                  'N') # defaulting admin_flag to 'N'
+                  # None, not 'N': the proc COALESCEs this, so None keeps the
+                  # existing flag. Passing 'N' silently demoted any admin who
+                  # saved their profile. Admin changes don't belong on this path.
+                  None)
 
         p_return_cd_o = self.store_proc(query, params)
 
