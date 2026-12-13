@@ -23,3 +23,9 @@ class user_address_map(db.Model):
     zip_cd = db.Column(db.Integer, nullable=False)
     country = db.Column(db.String(30), nullable=False)
     active_ind = db.Column(db.Boolean, nullable=False)
+
+class user_reset_code(db.Model):
+    email = db.Column(db.String(100), nullable=False)
+    reset_code = db.Column(db.String(6), nullable=False)
+    insert_ts = db.Column(db.DateTime, nullable=False)
+    expiry_ts = db.Column(db.DateTime, nullable=False)

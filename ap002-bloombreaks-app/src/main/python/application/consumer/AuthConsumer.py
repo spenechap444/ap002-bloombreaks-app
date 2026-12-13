@@ -3,6 +3,8 @@ from jsonschema import validate, ValidationError
 from application.consumer.core.facade.Auth import AuthService, require_auth
 from application.consumer.core.facade.model.infrastructure.repository.AuthDB import authDB
 from application.consumer.core.facade.model.infrastructure.utils.tokenUtil import create_access_token, ACCESS_TTL
+from application.consumer.core.facade.model.infrastructure.utils.randCode import generate_code
+from application.consumer.core.facade.model.infrastructure.utils.emailUtil import Email, EmailError
 import logging
 import os
 import json
@@ -46,10 +48,13 @@ def register():
         "message": "account created successfully"
     }), 200
 
-
-#TODO: remove this endpoint and move the logic to register endpoint
-@auth_bp.route('/emailDupCheck', methods=['POST'])
-def emailDupCheck():
+# first step of password reset logic
+@auth_bp.route('/init_password_reset', methods=['POST'])
+def send_email_validation():
+    '''
+    Accepts email as input.  Returns a failure if email is not existing, otherwise success message sent back.
+    Success message contains a jwt that client uses as bearer authentication for second request sent.
+    '''
     payload = request.get_json()
     if not payload:
         return jsonify({
@@ -59,7 +64,7 @@ def emailDupCheck():
 
     # Validate the payload against the template
     try:
-        validate(instance=payload, schema=contract_template['loginRequest'])
+        validate(instance=payload, schema = contract_template['init_password_reset'])
     except ValidationError as ve:
         return jsonify({
             "status": "error",
@@ -69,55 +74,52 @@ def emailDupCheck():
 
     db = authDB()
     auth = AuthService(db)
-    # service level implementation for checking email
-    found_flag, msg = auth.email_dup_check(payload)
 
-    if found_flag:
-        return jsonify({
-            "status": "failure",
-            "flag": found_flag,
-            "message": msg
-        }), 400
+    found = auth.email_check(payload)
+    if found:
+        code = generate_code()
+
+        # Email the code to the address on the account.
+        email = Email('BloomsHobbyShop@gmail.com')
+        email_body = email.craft_password_reset_msg(code)  # pass your DB expiry if not 15 min
+        try:
+            email.send_mail(p_recip_i=payload['data']['email'],
+                            p_subject_i='Your Bloom Breaks password reset code',
+                            p_msgbody_i=email_body)
+        except EmailError:
+            return jsonify({
+                "status": "error",
+                "message": "Could not send the reset email. Please try again."
+            }), 500
+        
+        
+
     else:
-        # creating the account
-        auth.register(payload)
         return jsonify({
-            "status": "success",
-            "flag": found_flag,
-            "message": msg
-        }), 200
+            "status": "error",
+            "message": "Email does not exist",
+            "error": None
+        }), 400
 
-#TODO: remove this endpoint and move the logic to register endpoint
-@auth_bp.route('/email_validate', methods=['POST'])
-def validate_email():
+@auth_bp.route('/validate_reset_code', methods=['POST'])
+def validate_reset_code():
     payload = request.get_json()
-    if not payload:
-        return jsonify({
-            "status": "error",
-            "message": "Missing JSON payload"
-        }), 400
 
-    # Validate the payload against the template
     try:
-        validate(instance=payload, schema = contract_template['login'])
+        validate(instance=payload, schema=contract_template.get('validateCodeRequest'))
+        logger.info('Request for reset code received...')
     except ValidationError as ve:
-        return jsonify({
-            "status": "error",
-            "message": "Invalid JSON format",
-            "error": str(ve)
-        }), 400
-
+        return jsonify({"status": "error",
+                        "message": "Invalid JSON format",
+                        "error": str(ve)
+                    }), 400
+    
     db = authDB()
     auth = AuthService(db)
+    
+    code_found = auth.fetch_validation_code(payload)
 
-    # found_flag, msg = auth.emailDupCheck(payload)
-    #
-    #
-    # return jsonify({
-    #     "status": "success",
-    #     "flag": found_flag,
-    #     "message": msg
-    # }), 200
+
 
 @auth_bp.route('/login', methods=['POST'])
 def fetch_auth():

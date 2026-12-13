@@ -40,8 +40,9 @@ class authDB(PostgresDB):
         return p_return_cd_o
 
     def update_user_info(self, user_type): # omitting email from update
-        query = 'CALL account_api_dbo.aip_update_user_info(%s, %s, %s, %s, %s, %s, %s, %s);'
+        query = 'CALL account_api_dbo.aip_update_user_info(%s, %s, %s, %s, %s, %s, %s, %s, %s);'
         params = (user_type.email,
+                  user_type.user_password,
                   user_type.first_name,
                   user_type.last_name,
                   user_type.user_name,
@@ -87,3 +88,6 @@ class authDB(PostgresDB):
         p_return_cd_o = self.store_proc(query, params)
 
         return p_return_cd_o
+    
+    def fetch_user_reset_code(self, user_reset_code_type):
+        query = 'SELECT * FROM account_api_dbo.aip_fetch_reset_code(%s, %s, %s)'

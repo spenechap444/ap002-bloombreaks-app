@@ -79,7 +79,7 @@ class AuthService(BaseService):
         self.db.store_new_user(user)
         return True, None
 
-    def email_dup_check(self, email_request):
+    def email_check(self, email_request):
         f_request = self._dict_to_namespace(email_request)
         user = users(email=f_request.data.email)
         logger.debug('Checking for duplicate email: %s', user.email)
@@ -87,7 +87,7 @@ class AuthService(BaseService):
         if user_cred is None:
             logger.debug('No existing email found')
             return False, 'No existing email found'
-        logger.info('Registration attempted with existing email: %s', user.email)
+        logger.info('Existing email found: %s', user.email)
         return True, 'Email already existing'
 
     def rm_security_cd(self, cancel_request, email_cd_mapping):
@@ -99,10 +99,14 @@ class AuthService(BaseService):
         user = users(email=f_request.data.email,
                      user_password = f_request.data.userPassword)
 
-        user.user_password = generate_password_hash(user.user_password)
-        user.account_id = generate_password_hash(user.email)
-        return_cd = self.db.store_new_user(user)
-        return return_cd
+        # test this out
+        if not self.email_check():
+            user.user_password = generate_password_hash(user.user_password)
+            user.account_id = generate_password_hash(user.email)
+            return_cd = self.db.store_new_user(user)
+            return return_cd
+        else:
+            return -1 # something else
     
     def update_user_info(self, updateRequest, email):
         # `email` comes from the verified JWT (g.current_user), NOT the request
@@ -139,6 +143,11 @@ class AuthService(BaseService):
             'joinDate': join_date.isoformat() if join_date is not None else None,
             'phoneNbr': row[9],
         }
+    
+    def fetch_auth_code(self, request):
+        f_request = self._dict_to_namespace(request=request)
+        
+
 
 def require_auth(fn):
     @wraps(fn)
