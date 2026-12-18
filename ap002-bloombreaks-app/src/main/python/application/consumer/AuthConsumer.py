@@ -1,8 +1,8 @@
 from flask import Blueprint, render_template, request, jsonify, g
 from jsonschema import validate, ValidationError
-from application.consumer.core.facade.Auth import AuthService, require_auth
+from application.consumer.core.facade.Auth import AuthService, require_auth, require_auth_or_reset
 from application.consumer.core.facade.model.infrastructure.repository.AuthDB import authDB
-from application.consumer.core.facade.model.infrastructure.utils.tokenUtil import create_access_token, ACCESS_TTL
+from application.consumer.core.facade.model.infrastructure.utils.tokenUtil import create_access_token, ACCESS_TTL, create_reset_token, is_reset_token, RESET_TTL
 from application.consumer.core.facade.model.infrastructure.utils.randCode import generate_code
 from application.consumer.core.facade.model.infrastructure.utils.emailUtil import Email, EmailError
 import logging
@@ -41,7 +41,19 @@ def register():
     db = authDB()
     auth = AuthService(db)
 
-    auth.register(payload)
+    return_cd = auth.register(payload)
+
+    if return_cd == -1:
+        # 409 Conflict: the request was fine, but the email is already taken.
+        return jsonify({
+            "status": "error",
+            "message": "An account with this email already exists"
+        }), 409
+    if return_cd != 0:
+        return jsonify({
+            "status": "error",
+            "message": f"Failed to create account, return code: {return_cd}"
+        }), 500
 
     return jsonify({
         "status": "success",
@@ -50,7 +62,7 @@ def register():
 
 # first step of password reset logic
 @auth_bp.route('/init_password_reset', methods=['POST'])
-def send_email_validation():
+def init_password_reset():
     '''
     Accepts email as input.  Returns a failure if email is not existing, otherwise success message sent back.
     Success message contains a jwt that client uses as bearer authentication for second request sent.
@@ -75,38 +87,37 @@ def send_email_validation():
     db = authDB()
     auth = AuthService(db)
 
-    found = auth.email_check(payload)
-    if found:
-        code = generate_code()
+    # produces an email containing a reset code
+    return_cd, return_msg = auth.generate_email_validation(payload)
 
-        # Email the code to the address on the account.
-        email = Email('BloomsHobbyShop@gmail.com')
-        email_body = email.craft_password_reset_msg(code)  # pass your DB expiry if not 15 min
-        try:
-            email.send_mail(p_recip_i=payload['data']['email'],
-                            p_subject_i='Your Bloom Breaks password reset code',
-                            p_msgbody_i=email_body)
-        except EmailError:
-            return jsonify({
-                "status": "error",
-                "message": "Could not send the reset email. Please try again."
-            }), 500
-        
-        
-
+    if return_cd == 0:
+        return jsonify({
+            "status": "success",
+            "message": return_msg
+        }), 200
+    elif return_cd == 1:
+        return jsonify({
+            "status": "error",
+            "message": return_msg
+        }), 400
     else:
         return jsonify({
             "status": "error",
-            "message": "Email does not exist",
-            "error": None
-        }), 400
+            "message": return_msg
+        }), 500
+    
 
 @auth_bp.route('/validate_reset_code', methods=['POST'])
 def validate_reset_code():
     payload = request.get_json()
+    if not payload:
+        return jsonify({
+            "status": "error",
+            "message": "Missing JSON payload"
+        }), 400
 
     try:
-        validate(instance=payload, schema=contract_template.get('validateCodeRequest'))
+        validate(instance=payload, schema=contract_template['validateCodeRequest'])
         logger.info('Request for reset code received...')
     except ValidationError as ve:
         return jsonify({"status": "error",
@@ -117,7 +128,27 @@ def validate_reset_code():
     db = authDB()
     auth = AuthService(db)
     
-    code_found = auth.fetch_validation_code(payload)
+    return_cd, return_msg = auth.authorize_validation_code(payload)
+    
+    if return_cd == 0:
+        # payload, not request: request is Flask's request object, not the JSON body.
+        f_request = auth._dict_to_namespace(payload)
+        # A reset token, not a login token: it expires in RESET_TTL and is only
+        # accepted by /auth/update_user_info for setting a new password.
+        token = create_reset_token(email=f_request.data.email)
+        return jsonify({
+            "status": "success",
+            "message": "User has proved ownership of the email",
+            "reset_token": token,
+            "token_type": "Bearer",
+            "expires_in": int(RESET_TTL.total_seconds())
+        }), 200
+    else:
+        # 401: the request was well-formed, but the code didn't prove ownership.
+        return jsonify({
+            "status": "error",
+            "message": return_msg
+        }), 401
 
 
 
@@ -157,8 +188,11 @@ def fetch_auth():
             "message": "Invalid credentials"
         }), 401
     
+# Profile fields on updateUserInfoRequest; a reset token must leave all of them null.
+PROFILE_FIELDS = ('firstName', 'lastName', 'userName', 'bio', 'notifications', 'phoneNbr')
+
 @auth_bp.route('/update_user_info', methods=['POST'])
-@require_auth
+@require_auth_or_reset
 def update_user_info():
     payload = request.get_json()
     if not payload:
@@ -176,6 +210,23 @@ def update_user_info():
             "message": "Invalid JSON format",
             "error": str(ve)
         }), 400
+
+    # Each kind of token gets exactly one job on this route:
+    #   reset token   -> set a new password, nothing else
+    #   session token -> edit the profile, never the password (a stolen
+    #                    session shouldn't be able to lock the owner out)
+    data = payload['data']
+    if is_reset_token(g.current_user):
+        if not data.get('userPassword') or any(data.get(f) is not None for f in PROFILE_FIELDS):
+            return jsonify({
+                "status": "error",
+                "message": "A password reset token can only be used to set a new password"
+            }), 403
+    elif data.get('userPassword') is not None:
+        return jsonify({
+            "status": "error",
+            "message": "Use the password reset flow to change your password"
+        }), 403
 
     db = authDB()
     auth = AuthService(db)

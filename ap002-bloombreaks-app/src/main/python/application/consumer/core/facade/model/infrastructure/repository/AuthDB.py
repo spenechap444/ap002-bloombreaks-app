@@ -89,5 +89,25 @@ class authDB(PostgresDB):
 
         return p_return_cd_o
     
-    def fetch_user_reset_code(self, user_reset_code_type):
-        query = 'SELECT * FROM account_api_dbo.aip_fetch_reset_code(%s, %s, %s)'
+    def fetch_user_reset_code(self, p_email_i, p_timestamp_i):
+        # aip_fetch_reset_code returns only the newest code row for the email
+        # that is still valid at p_timestamp_i (naive UTC), or nothing.
+        query = 'SELECT * FROM account_api_dbo.aip_fetch_reset_code(%s, %s);'
+        params = (p_email_i, p_timestamp_i)
+
+        result = self.fetch_proc(query, params)
+        if isinstance(result, list) and result:
+            return result[0] # (email, reset_code, insert_ts, expiry_ts)
+        else:
+            return None
+
+    def store_user_reset_code(self, user_reset_code_type):
+        query = 'CALL account_api_dbo.aip_store_user_reset_code(%s, %s, %s, %s);'
+        params = (user_reset_code_type.email,
+                  user_reset_code_type.reset_code,
+                  user_reset_code_type.insert_ts,
+                  user_reset_code_type.expiry_ts)
+
+        p_return_cd_o = self.store_proc(query, params)
+
+        return p_return_cd_o
