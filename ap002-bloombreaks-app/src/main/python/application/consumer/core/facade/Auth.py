@@ -107,7 +107,8 @@ class AuthService(BaseService):
     def register(self, registerRequest):
         f_request = self._dict_to_namespace(registerRequest)
         user = users(email=f_request.data.email,
-                     user_password = f_request.data.userPassword)
+                     user_password = f_request.data.userPassword,
+                     admin_flag='N')
 
         # email_check returns (found, msg). The tuple itself is always truthy,
         # so it has to be unpacked before testing it.
