@@ -14,6 +14,4 @@ class BaseService:
         return request
 
     def _get_current_timestamp(self):
-        return datetime.now(timezone.utc)
-    
-    
+        return datetime.now(timezone.utc)    

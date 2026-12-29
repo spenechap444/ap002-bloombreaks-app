@@ -116,3 +116,49 @@ class Email:
         html += f'<h2 style="font-size: 20px; font-weight: bold;"> {p_sec_cd_i}</h2>'
 
         return html
+
+    def craft_password_reset_msg(self, p_sec_cd_i, p_expiry_min_i=15) -> str:
+        """HTML body for the password-reset code email.
+
+        Table layout + inline styles only: Gmail/Outlook strip <style> blocks
+        and don't reliably support flexbox. Colours match the website theme.
+        p_expiry_min_i should match however long the DB keeps the code valid.
+        """
+        html = f'''
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#faf8f5; padding:24px 0;">
+  <tr>
+    <td align="center">
+      <table role="presentation" width="480" cellpadding="0" cellspacing="0" style="max-width:480px; width:100%; background-color:#ffffff; border:1px solid #e2ddd4; border-top:4px solid #c1121f; border-radius:12px; font-family:Arial, Helvetica, sans-serif; color:#1a1a1a;">
+        <tr>
+          <td style="padding:32px 32px 8px;">
+            <h1 style="margin:0 0 16px; font-size:24px; font-weight:bold; color:#0b0b0b;">Reset your password</h1>
+            <p style="margin:0 0 16px; font-size:15px; line-height:1.5;">
+              We received a request to reset the password for your Bloom Breaks account.
+              Enter this code on the website to continue:
+            </p>
+          </td>
+        </tr>
+        <tr>
+          <td align="center" style="padding:8px 32px 16px;">
+            <div style="display:inline-block; padding:14px 28px; background-color:#0b0b0b; border-radius:8px; font-family:'Courier New', Courier, monospace; font-size:32px; font-weight:bold; letter-spacing:8px; color:#d4af37;">{p_sec_cd_i}</div>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:8px 32px 32px;">
+            <p style="margin:0 0 16px; font-size:14px; line-height:1.5;">
+              This code expires in <strong>{p_expiry_min_i} minutes</strong>.
+            </p>
+            <p style="margin:0 0 16px; font-size:14px; line-height:1.5; color:#6b6560;">
+              If you didn\'t ask to reset your password, you can ignore this email.
+              Your password won\'t change unless someone enters this code.
+            </p>
+            <p style="margin:0; padding-top:16px; border-top:1px solid #e2ddd4; font-size:12px; line-height:1.5; color:#6b6560;">
+              Never share this code with anyone. Bloom Breaks will never ask you for it.
+            </p>
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>'''
+        return html

@@ -2,7 +2,7 @@ from flask import Blueprint, request, jsonify
 from jsonschema import validate, ValidationError
 from application.consumer.core.facade.Text import TextService
 from application.consumer.core.facade.model.infrastructure.repository.TextDB import textDB
-from application.consumer.core.facade.Auth import AuthService
+from application.consumer.core.facade.Auth import AuthService, require_admin
 from application.consumer.core.facade.model.infrastructure.repository.AuthDB import authDB
 import os
 import json
@@ -13,6 +13,7 @@ with open(os.path.join(os.path.dirname(__file__), 'templates/textContracts.json'
     contract_template = json.load(f)
 
 @text_bp.route('/promotion', methods=['POST'])
+@require_admin
 def send_promotion():
     payload = request.get_json()
     if not payload:
@@ -32,15 +33,6 @@ def send_promotion():
             "message": "Invalid JSON format",
             "error": str(ve)
         }), 400
-
-    auth_db = authDB()
-    auth = AuthService(auth_db)
-    user, err_msg = auth.login(payload, admin_check=True)
-    if user is None:
-        return jsonify({    
-            "status": "error",
-            "message": err_msg or "Unauthorized"
-        }), 401
 
     db = textDB()
     text = TextService(db)

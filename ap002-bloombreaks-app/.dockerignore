@@ -24,3 +24,6 @@ tests/
 .gitignore
 Dockerfile
 .dockerignore
+
+# EB CLI state + old deploy bundles - never needed in the image
+.elasticbeanstalk/
